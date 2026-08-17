@@ -1,0 +1,30 @@
+# Terraform state（含敏感资源信息）与 provider 缓存
+*.tfstate
+*.tfstate.*
+.terraform/
+
+# Terraform plan 输出（二进制）
+*.plan
+plan.out
+
+# Terraform 变量（可能含敏感配置）——保留示例文件
+*.tfvars
+!terraform.tfvars.example
+
+# 本地生成的 SSH 密钥对
+keys/
+
+# deploy-all.sh 日志
+logs/
+
+# 云厂商凭据
+accesskey.txt
+
+# Ansible：自动生成的静态 inventory（由 generate_inventory.sh --write 重新生成）
+ansible/inventory/hosts.yml
+
+# Ansible
+*.retry
+
+# 本地 Claude Code 配置
+.claude/

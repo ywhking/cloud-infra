@@ -1,0 +1,67 @@
+# ============================================================
+# Input Parameters (输入参数)
+# ============================================================
+# Copy this file to terraform.tfvars and modify values as needed.
+
+# 1. 地域 (Alibaba Cloud region) — 必填
+alicloud_region = "cn-wulanchabu"
+
+# 2. VSwitch 可用区 (Availability zone) — 必填，同时应用于公网/内网两个子网
+vswitch_zone = "cn-wulanchabu-a"
+
+# 3. VPC IPv4 地址范围 (CIDR block for the VPC) — 可选，默认 172.16.0.0/16
+vpc_cidr = "172.16.0.0/16"
+
+# 4. 资源组名称 (Resource group name) — 必填
+resource_group_name = "tf-resource-group"
+
+# 5. 公网设备（公网子网）— 必填
+#    cidr      公网子网 IP 地址段（须位于 vpc_cidr 内，且与内网子网不重叠）
+#    instances map key = ECS 实例名称；密钥对名称自动生成为 "KEY-<实例名称>"
+#      host_name   实例主机名
+#      public_ip   是否有公网 IP（需求要求公网子网设备均分配公网 IP，必须为 true；
+#                  分配后直连互联网，带宽 10Mbps 按流量计费）
+#      is_bastion  是否堡垒机（NAT 网关）— 有且仅有一个，且必须 public_ip = true
+#      domain_name 子域名前缀（不含主域名）— 必填，用于添加云解析 A 记录：
+#                  记录完整域名为 <domain_name>.<主域名>（如 bastion.ohmynet.vip）→ 该实例公网 IP
+public_devices = {
+  cidr = "172.16.0.0/24"
+  instances = {
+    "tf-ecs-bastion" = {
+      host_name  = "bastion"
+      public_ip  = true
+      is_bastion = true
+      domain_name = "bastion"
+    }
+    "tf-ecs-web" = {
+      host_name  = "web"
+      public_ip  = true
+      is_bastion = false
+      domain_name = "web"
+    }
+  }
+}
+
+# 6. 内网设备（内网子网）— 必填
+#    cidr      内网子网 IP 地址段（须位于 vpc_cidr 内，且与公网子网不重叠）
+#    instances 实例无公网 IP，外网流量经堡垒机 NAT 转发
+internal_devices = {
+  cidr = "172.16.1.0/24"
+  instances = {
+    "tf-ecs-db" = {
+      host_name = "db"
+    }
+  }
+}
+
+# --- 以下为可选参数 ---
+
+# 7. SSH 公钥内容（可选，留空则通过 generate_key.sh 本地自动生成）
+# ecs_ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2E..."
+
+# 8. ECS 实例类型（可选，默认 ecs.t6-c1m2.large）
+# ecs_instance_type = "ecs.t6-c1m2.large"
+
+# 9. 已注册的主域名（可选，默认 ohmynet.vip）— 需已接入阿里云云解析 DNS。
+#    仅为堡垒机（is_bastion = true）添加 A 记录：<host_name>.<domain_name> → 堡垒机公网 IP
+# domain_name = "ohmynet.vip"
