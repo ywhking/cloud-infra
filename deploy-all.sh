@@ -5,7 +5,7 @@
 # 流程:
 #   1. terraform apply          创建云资源（VPC/子网/ECS/安全组/DNS）
 #   2. generate_inventory.sh    生成 Ansible 静态 inventory（hosts.yml）
-#   3. setup-network.yml        配置 NAT 网关 + 内网外网连通验证
+#   3. setup-nat-gateway.yml        配置堡垒机 NAT 网关（iptables + IP 转发）
 #   4. setup-docker.yml         所有 ECS 安装 Docker
 #   5. setup-netbird.yml        堡垒机部署 NetBird 服务端
 #   6. setup-netbird-agent.yml  安装 NetBird 客户端并注册 peer
@@ -21,14 +21,14 @@
 #
 # 常用环境变量（均有默认值）:
 #   ALICLOUD_ACCESS_KEY / ALICLOUD_SECRET_KEY   阿里云凭证（必需，或 ~/.alibabacloud/credentials）
-#   NETBIRD_LETSENCRYPT_EMAIL                    Let's Encrypt 邮箱（默认 admin@ohmynet.vip）
+#   NETBIRD_LETSENCRYPT_EMAIL                    Let's Encrypt 邮箱（默认 admin@<主域名>，由 playbook 从部署域名推导）
 #   NETBIRD_ADMIN_EMAIL / NETBIRD_ADMIN_PASSWORD NetBird 初始 admin 覆盖（默认见 setup-netbird.yml）
 #   NETBIRD_PACKAGE / NETBIRD_DOMAIN             NetBird 服务端离线包 / 域名覆盖
 #   NETBIRD_BINARY / NETBIRD_MANAGEMENT_URL / NETBIRD_SETUP_EMAIL / NETBIRD_SETUP_PASSWORD / NETBIRD_AGENT_TARGET
 #   DOCKER_REPO_BASE / DOCKER_MIRRORS / DOCKER_TARGET
-#     中国区加速安装 Docker（download.docker.com 会被 GFW 间歇性 RST）:
-#     DOCKER_REPO_BASE=https://mirrors.aliyun.com/docker-ce/linux/ubuntu \
-#     DOCKER_MIRRORS=https://docker.m.daocloud.io
+#     Docker 安装 apt 源 / 镜像加速器 / 目标主机。
+#     默认阿里云镜像源 + DaoCloud 加速器（download.docker.com 会被 GFW 限速）；
+#     显式设空可禁用对应透传，如: DOCKER_MIRRORS= ./deploy-all.sh
 #   DEPLOY_RETRY_TIMES   每步最大重试次数（默认 3）
 #   DEPLOY_RETRY_DELAY   重试基础等待秒数（默认 15，指数退避，上限 60s）
 #   SSH_WAIT_RETRIES     等待 ECS SSH 就绪的尝试次数（默认 15）
@@ -52,7 +52,15 @@ DEPLOY_RETRY_DELAY="${DEPLOY_RETRY_DELAY:-15}"
 SSH_WAIT_RETRIES="${SSH_WAIT_RETRIES:-15}"
 TF_APPLY_TIMEOUT="${TF_APPLY_TIMEOUT:-1800}"
 PLAYBOOK_TIMEOUT="${PLAYBOOK_TIMEOUT:-3600}"
-NETBIRD_LETSENCRYPT_EMAIL="${NETBIRD_LETSENCRYPT_EMAIL:-admin@ohmynet.vip}"
+NETBIRD_LETSENCRYPT_EMAIL="${NETBIRD_LETSENCRYPT_EMAIL:-}"
+# Let's Encrypt 邮箱不再硬编码默认值: 未设置/显式设空时不透传 -e，
+# 由 playbook 从部署域名推导 admin@<主域名>（与初始 admin 邮箱一致）
+
+# Docker 安装默认走阿里云 apt 镜像 + DaoCloud 加速器（官方源 download.docker.com
+# 经 GFW 限速，实测安装耗时 620s+）。显式设空可禁用对应透传（回落 playbook 默认值）：
+#   DOCKER_MIRRORS= ./deploy-all.sh    # 不配置镜像加速器
+DOCKER_REPO_BASE="${DOCKER_REPO_BASE-https://mirrors.aliyun.com/docker-ce/linux/ubuntu}"
+DOCKER_MIRRORS="${DOCKER_MIRRORS-https://docker.m.daocloud.io}"
 
 # ---- 日志（所有输出同时写入日志文件）----
 mkdir -p "$LOG_DIR"
@@ -76,7 +84,7 @@ usage() {
   terraform  创建云资源 (terraform apply)
   inventory  生成 Ansible inventory (generate_inventory.sh --write)
   ssh_wait   等待 ECS SSH 就绪 (ansible all -m ping)
-  network    配置 NAT 网关 + 内网连通 (setup-network.yml)
+  network    配置堡垒机 NAT 网关 (setup-nat-gateway.yml)
   docker     安装 Docker 环境 (setup-docker.yml)
   netbird    部署 NetBird 服务端 (setup-netbird.yml)
   agent      安装 NetBird 客户端并注册 (setup-netbird-agent.yml)
@@ -114,14 +122,6 @@ preflight() {
             exit 1
         fi
     fi
-
-    # 软检查: 离线安装包 / 客户端二进制（默认路径缺失仅警告，可用环境变量覆盖）
-    if [[ ! -f "/home/ywhking/develop/netbird-install-20260816.tar.gz" ]]; then
-        warn "NetBird 服务端离线包不存在（setup-netbird.yml 默认路径），可用 NETBIRD_PACKAGE 覆盖"
-    fi
-    if [[ ! -f "/home/ywhking/develop/netbird/netbird" ]]; then
-        warn "NetBird 客户端二进制不存在（setup-netbird-agent.yml 默认路径），可用 NETBIRD_BINARY 覆盖"
-    fi
 }
 
 # ---- 各步骤实现（重试循环调用）----
@@ -141,7 +141,7 @@ step_ssh_wait() {
 }
 
 step_network() {
-    ( cd "$ANSIBLE_DIR" && timeout "$PLAYBOOK_TIMEOUT" ansible-playbook playbooks/setup-network.yml )
+    ( cd "$ANSIBLE_DIR" && timeout "$PLAYBOOK_TIMEOUT" ansible-playbook playbooks/setup-nat-gateway.yml )
 }
 
 step_docker() {
@@ -158,8 +158,8 @@ step_netbird() {
     if [[ -n "${NETBIRD_DOMAIN:-}" ]]; then extra+=( -e "netbird_domain=$NETBIRD_DOMAIN" ); fi
     if [[ -n "${NETBIRD_ADMIN_EMAIL:-}" ]]; then extra+=( -e "netbird_admin_email=$NETBIRD_ADMIN_EMAIL" ); fi
     if [[ -n "${NETBIRD_ADMIN_PASSWORD:-}" ]]; then extra+=( -e "netbird_admin_password=$NETBIRD_ADMIN_PASSWORD" ); fi
-    ( cd "$ANSIBLE_DIR" && timeout "$PLAYBOOK_TIMEOUT" ansible-playbook playbooks/setup-netbird.yml \
-        -e "netbird_letsencrypt_email=$NETBIRD_LETSENCRYPT_EMAIL" "${extra[@]}" )
+    if [[ -n "${NETBIRD_LETSENCRYPT_EMAIL:-}" ]]; then extra+=( -e "netbird_letsencrypt_email=$NETBIRD_LETSENCRYPT_EMAIL" ); fi
+    ( cd "$ANSIBLE_DIR" && timeout "$PLAYBOOK_TIMEOUT" ansible-playbook playbooks/setup-netbird.yml "${extra[@]}" )
 }
 
 step_agent() {
@@ -254,7 +254,7 @@ declare -A STEP_DESC=(
     [terraform]="创建云资源（VPC/子网/ECS/安全组/DNS）"
     [inventory]="生成 Ansible 静态 inventory（hosts.yml）"
     [ssh_wait]="等待 ECS SSH 就绪"
-    [network]="配置 NAT 网关 + 内网外网连通验证"
+    [network]="配置堡垒机 NAT 网关（iptables + IP 转发）"
     [docker]="安装 Docker 环境"
     [netbird]="部署 NetBird 服务端（traefik + dashboard + server）"
     [agent]="安装 NetBird 客户端并注册 peer"
@@ -307,7 +307,8 @@ log "  Mynet 一键部署"
 log "  日志文件: $LOG_FILE"
 log "  重试: 每步最多 $DEPLOY_RETRY_TIMES 次（指数退避，基础 ${DEPLOY_RETRY_DELAY}s，上限 60s）"
 log "  SSH 等待: $SSH_WAIT_RETRIES 次 | terraform 超时: ${TF_APPLY_TIMEOUT}s | playbook 超时: ${PLAYBOOK_TIMEOUT}s"
-log "  NetBird Let's Encrypt 邮箱: $NETBIRD_LETSENCRYPT_EMAIL"
+log "  NetBird Let's Encrypt 邮箱: ${NETBIRD_LETSENCRYPT_EMAIL:-（默认 admin@<主域名>，playbook 推导）}"
+log "  Docker 源: ${DOCKER_REPO_BASE:-（未配置）} | 加速器: ${DOCKER_MIRRORS:-（未配置）}"
 log "======================================================"
 
 for i in "${!STEPS_ORDER[@]}"; do

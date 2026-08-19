@@ -1,0 +1,57 @@
+# ============================================================
+# 回滚堡垒机 NAT 网关（setup-nat-gateway.yml 的逆操作，声明式、幂等）
+# ============================================================
+# 与 setup 对称：关闭 IP 转发 + 移除 MASQUERADE/FORWARD 规则 + 持久化。
+# 回滚后内网 ECS 外网中断为预期；恢复外网重跑 setup-nat-gateway.yml。
+#
+# 用法:
+#   ansible-playbook playbooks/delete-nat-gateway.yml
+
+- name: Rollback NAT gateway on bastion ECS
+  hosts: nat_gateway
+  gather_facts: yes
+
+  vars:
+    nat_iface: "{{ ansible_facts.default_ipv4.interface | default('eth0') }}"
+    nat_sysctl_file: /etc/sysctl.d/99-nat-gateway.conf
+
+  tasks:
+    - name: 安装 iptables-persistent（提供 netfilter-persistent）
+      ansible.builtin.apt:
+        name: iptables-persistent
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: 关闭 IP 转发
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: "0"
+        sysctl_file: "{{ nat_sysctl_file }}"
+        reload: yes
+        sysctl_set: yes
+
+    - name: 移除 MASQUERADE 规则
+      ansible.builtin.iptables:
+        table: nat
+        chain: POSTROUTING
+        source: "{{ vpc_cidr }}"
+        out_interface: "{{ nat_iface }}"
+        jump: MASQUERADE
+        comment: "NAT gateway: masquerade"
+        state: absent
+
+    - name: 移除 FORWARD 转发规则
+      ansible.builtin.iptables:
+        chain: FORWARD
+        in_interface: "{{ nat_iface }}"
+        out_interface: "{{ nat_iface }}"
+        jump: ACCEPT
+        comment: "NAT gateway: forward"
+        state: absent
+
+    - name: 持久化 iptables 规则
+      ansible.builtin.command: netfilter-persistent save
+      changed_when: true

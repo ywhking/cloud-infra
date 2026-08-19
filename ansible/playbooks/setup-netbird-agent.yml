@@ -1,17 +1,13 @@
 # ============================================================
-# Ansible Playbook: 基于自建二进制安装 NetBird 客户端（agent）
+# Ansible Playbook: 基于自建二进制安装 NetBird 客户端（agent，声明式）
 # ============================================================
 #
-# 说明: 不走官方仓库（pkgs.netbird.io / GitHub Releases）——将本地
-#   自构建的 netbird 二进制和安装脚本（scripts/install_netbird_bin.sh）
-#   预先上传到目标 ECS，再在目标机上静默执行安装。
+# 说明: 不走官方仓库——将本地自构建的 netbird 二进制直接 copy 到目标机，
+#   用声明式模块完成安装（copy/systemd/lineinfile），不再上传/执行安装脚本。
 #   仅安装 CLI（netbird），不安装 netbird-ui（无桌面环境）。
-#   安装完成后自动通过 setup key 注册 peer：
-#     每台 ECS 独立调用 scripts/get_setup_key.sh（在堡垒机上执行）获取
-#     setup key（名称 = 该 ECS 主机名），再执行 netbird up 注册连接。
-#   网络路径修复: 自动在目标机 /etc/hosts 将管理域名指向堡垒机私网 IP —— 管理域名解析到
-#     堡垒机公网 IP，内网机经 NAT 访问会陷入 hairpin 环路（netbird up 注册挂死）；
-#     走 VPC local 路由直达私网 IP 则无此问题。堡垒机自身跳过。
+#   安装完成后自动通过 setup key 注册 peer：每台 ECS 独立调用
+#   scripts/get_setup_key.sh（在堡垒机上执行）获取 setup key（名称 = 该 ECS
+#   主机名），再执行 netbird up 注册连接。
 #
 # 使用方法:
 #   # 默认: 内网设备（internal 组）
@@ -21,110 +17,48 @@
 #   ansible-playbook playbooks/setup-netbird-agent.yml -l web-server
 #   ansible-playbook playbooks/setup-netbird-agent.yml -e netbird_agent_target=public
 #
-#   # 指定二进制路径 / 管理服务器地址（默认从堡垒机域名自动推导）
+#   # 指定二进制路径 / 管理服务器地址
 #   ansible-playbook playbooks/setup-netbird-agent.yml \
 #     -e netbird_binary=/path/to/netbird \
 #     -e netbird_management_url=https://bastion.ohmynet.vip
 #
-#   # 覆盖 get_setup_key.sh 的登录账号（留空则用脚本内置默认值）
-#   ansible-playbook playbooks/setup-netbird-agent.yml \
-#     -e netbird_setup_email=admin@ohmynet.vip -e netbird_setup_password=xxx
+# 幂等: 全程声明式模块天然幂等（copy 内容一致则跳过、systemd 已启用/运行则跳过、
+#   lineinfile 条目已存在则跳过）。setup key 仅在 peer 未注册时创建，不重复堆积；
+#   netbird up 仅在未注册或已注册但断开时执行，已连接则跳过（重复执行无 changed）。
+# 更新客户端: 替换本地二进制后重跑本 playbook（copy 检测内容变化 → handler 重启）。
+# 强制重装: 先 delete-netbird-agent.yml 卸载，再本 playbook 重装。
 #
 # 前置条件:
 #   - terraform apply + ./inventory/generate_inventory.sh --write
 #   - NetBird 服务端已部署（playbooks/setup-netbird.yml）
-#   - 安全组已放行管理服务器 443/tcp + 3478/udp（vpc.tf 中 allow_stun 规则）
+#   - 安全组放行 443/tcp + 3478/udp（vpc.tf allow_stun 规则）
 #   - 堡垒机（nat_gateway 组）已安装 curl + python3（get_setup_key.sh 依赖）
-#
-# 幂等性: 已安装 + 二进制与本地一致 + peer 已连接的主机在预检后直接跳过
-#   （meta: end_host）；二进制不一致（更新场景）走完整安装流程；setup key 仅
-#   在未注册时创建，不会重复堆积。更新客户端: 替换本地二进制后重跑本 playbook 即可。
 # ============================================================
 
-- name: Install NetBird agent (self-built binary) + setup key registration
+- name: Install NetBird agent (self-built binary)
   hosts: "{{ netbird_agent_target | default('internal', true) }}"
   gather_facts: yes
   tags: [netbird-agent]
 
   vars:
-    # 本地自构建二进制（netbirdio/netbird 源码构建产物，如 go build -o netbird ./client），
-    # 可用 -e netbird_binary=... 覆盖
+    # 本地自构建二进制（netbirdio/netbird 源码构建产物，可用 -e netbird_binary= 覆盖）
     netbird_binary: /home/ywhking/develop/netbird/netbird
-    # 管理服务器地址（优先级）:
-    #   -e netbird_management_url > inventory hostvar netbird_management_url
-    #   （generate_inventory.sh 自动生成，即 https://堡垒机域名）
-    #
-    # ---- setup key 获取（每台 ECS 独立一个，名称 = 该 ECS 主机名）----
-    # 注意: get_setup_key.sh 必须在云端堡垒机（nat_gateway 组）上执行，而非控制机——
-    # 控制机（家庭网络）访问 *.ohmynet.vip:443 的 TLS 握手会被 GFW/ISP 按 SNI 重置
-    # （实测: 同 IP 换任何其他 SNI 均可正常握手），堡垒机在阿里云内网路径不受影响，
-    # 与 setup-netbird.yml 的 --no-key 登录验证走同一路径。
-    netbird_bastion: "{{ groups['nat_gateway'] | first }}"   # 堡垒机主机名（inventory nat_gateway 组）
+    # 堡垒机主机名（inventory nat_gateway 组）
+    netbird_bastion: "{{ groups['nat_gateway'] | first }}"
+    # ---- setup key 获取（get_setup_key.sh 在堡垒机上执行，每台 ECS 独立一个）----
+    # 注意: 必须在堡垒机上执行——控制机（家庭网络）访问 *.ohmynet.vip:443 的 TLS 握手
+    # 会被 GFW/ISP 按 SNI 重置，堡垒机在阿里云内网路径不受影响。
     netbird_setup_key_script: "{{ playbook_dir }}/../scripts/get_setup_key.sh"
-    netbird_setup_key_days: 7        # setup key 有效天数（-e netbird_setup_key_days=... 覆盖）
+    netbird_setup_key_days: 7        # setup key 有效天数（-e netbird_setup_key_days= 覆盖）
     netbird_setup_key_name: "{{ inventory_hostname }}"   # 名称与 ECS 名称保持一致
     netbird_setup_email: ""          # 覆盖 get_setup_key.sh 内置 EMAIL（留空用脚本默认）
     netbird_setup_password: ""       # 覆盖 get_setup_key.sh 内置 PASSWORD（留空用脚本默认）
+    # 禁用地理定位数据库下载（中国区 MaxMind 访问挂起导致 daemon 卡死）
+    netbird_disable_geolocation: "1"
 
   tasks:
-    # --- 预检（只读，始终执行） ---
-    - name: 显示目标主机信息
-      ansible.builtin.debug:
-        msg:
-          - "主机: {{ inventory_hostname }} ({{ ansible_host }})"
-          - "本地二进制: {{ netbird_binary }}"
-
-    - name: 预检本地二进制存在
-      ansible.builtin.stat:
-        path: "{{ netbird_binary }}"
-        checksum_algorithm: sha256
-      delegate_to: localhost
-      run_once: true
-      register: bin_stat
-
-    - name: 确认本地二进制存在
-      ansible.builtin.assert:
-        that:
-          - bin_stat.stat.exists
-          # 10MB 下限防传错文件（netbird CLI 二进制通常 60-90MB）
-          - bin_stat.stat.size > 10000000
-        fail_msg: >-
-          未找到自构建 netbird 二进制: {{ netbird_binary }}
-          请先构建: cd netbird 源码目录 && GOOS=linux GOARCH=amd64 make build，
-          或用 -e netbird_binary=/path/to/netbird 指定路径
-
-    # --- 快速跳过: 已安装 + 二进制一致 + peer 已连接的主机 ---
-    # 「状态 OK」的主机直接 meta: end_host 结束本 play，不再执行 /etc/hosts 修复、
-    # 二进制上传、安装脚本、setup key 获取等后续步骤；二进制校验和与本地不一致
-    # （更新场景）或未连接（需修复/注册）则继续完整流程。
-    - name: 检查目标机安装与连接状态（快速跳过预检）
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: |
-          set -u
-          if [[ ! -f /usr/bin/netbird ]]; then
-            echo NOT_INSTALLED
-            exit 0
-          fi
-          sha256sum /usr/bin/netbird | awk '{print $1}'
-          if timeout 10 netbird status --json 2>/dev/null | grep -q '"Connected"'; then
-            echo CONNECTED
-          else
-            echo NOT_CONNECTED
-          fi
-      register: nb_quick_check
-      changed_when: false
-      check_mode: false
-
-    - name: 跳过已安装且状态 OK 的主机（二进制一致 + peer 已连接）
-      ansible.builtin.meta: end_host
-      when:
-        - "'NOT_INSTALLED' not in nb_quick_check.stdout"
-        - bin_stat.stat.checksum in nb_quick_check.stdout
-        - "'CONNECTED' in nb_quick_check.stdout"
-
     # --- 确定管理服务器地址 ---
-    - name: 确定 NetBird 管理服务器地址
+    - name: 确定管理服务器地址
       ansible.builtin.set_fact:
         netbird_mgmt_url: "{{ netbird_management_url | default(hostvars[inventory_hostname].netbird_management_url | default('', true), true) }}"
 
@@ -135,21 +69,25 @@
           - netbird_mgmt_url is match('^https://')
         fail_msg: >-
           无法确定管理服务器地址 — 请用 -e netbird_management_url=https://<域名> 显式指定，
-          或重跑 ./inventory/generate_inventory.sh --write 生成 hostvar
-          （当前值: '{{ netbird_mgmt_url }}'）
+          或重跑 ./inventory/generate_inventory.sh --write（当前值: '{{ netbird_mgmt_url }}'）
 
-    # --- 网络路径修复: 内网机经堡垒机私网 IP 访问管理服务器 ---
-    # 背景: 管理域名解析到堡垒机公网 IP，内网机默认路由（0.0.0.0/0 → 堡垒机 ENI）把
-    #       流量送到堡垒机 NAT 出去后，目的地却是堡垒机自己的公网 IP —— hairpin 环路，
-    #       SYN 无人应答，netbird up 注册 180s 挂死（实测三台内网机同症状）。
-    # 修复: /etc/hosts 将管理域名指向堡垒机私网 IP（VPC local 路由直达，不经 NAT）。
-    #       管理 URL 保持 https://<域名> 不变，TLS 证书校验不受影响；
-    #       堡垒机自身跳过（它就是服务端，经公网 IP 访问自己正常）。
-    - name: 提取管理域名
+    # --- 拆分地址供配置写入（scheme / host；host 无端口时补 :443） ---
+    - name: 拆分管理服务器地址
       ansible.builtin.set_fact:
         netbird_mgmt_domain: "{{ netbird_mgmt_url | regex_replace('^https://([^/:]+).*$', '\\1') }}"
+        netbird_mgmt_host: "{{ netbird_mgmt_url | regex_replace('^https://([^/]+).*$', '\\1') }}"
 
-    - name: 内网机经堡垒机私网 IP 解析管理域名（规避 hairpin NAT 环路）
+    - name: 补全默认端口
+      ansible.builtin.set_fact:
+        netbird_mgmt_host: "{{ netbird_mgmt_host + ':443' }}"
+      when: "':' not in netbird_mgmt_host"
+
+    # --- 网络路径修复: 内网机经堡垒机私网 IP 访问管理服务器 ---
+    # 管理域名解析到堡垒机公网 IP，内网机默认路由（0.0.0.0/0 → 堡垒机 ENI）会把
+    # 流量送回堡垒机自身公网 IP，陷入 hairpin 环路（netbird up 注册挂死）。
+    # 修复: /etc/hosts 将管理域名指向堡垒机私网 IP（VPC local 路由直达，不经 NAT）。
+    # 堡垒机自身跳过（它就是服务端，经公网 IP 访问自己正常）。
+    - name: 内网机经堡垒机私网 IP 解析管理域名
       ansible.builtin.lineinfile:
         path: /etc/hosts
         regexp: "{{ netbird_mgmt_domain }}$"
@@ -157,95 +95,110 @@
         state: present
       when: inventory_hostname != netbird_bastion
 
-    # --- 上传二进制与安装脚本（copy 模块幂等: 内容一致时跳过） ---
-    - name: 上传 netbird 二进制到目标机
+    # --- 安装二进制（copy 幂等: 内容一致则跳过；内容变化 → 触发重启） ---
+    - name: 安装 netbird 二进制
       ansible.builtin.copy:
         src: "{{ netbird_binary }}"
-        dest: /root/netbird
+        dest: /usr/bin/netbird
         owner: root
         group: root
         mode: "0755"
+      notify: restart netbird
 
-    - name: 上传安装脚本到目标机
+    # --- 写入客户端配置（ManagementURL，供 daemon 启动时读取） ---
+    # 自建 dev 版客户端 Config.ManagementURL 为 Go url.URL 结构体，JSON 须写结构体
+    # 形式（Scheme/Host），写成字符串会让 daemon 启动即 FATAL。只写 legacy
+    # /etc/netbird/config.json：daemon 首次 netbird up 时经 CopyDefaultProfileIfNotExists
+    # 把它快照为 profile /var/lib/netbird/default.json，此后 profile 为权威、不再读 legacy。
+    # 幂等关键：**不得覆盖 profile**——profile 存有 wireguard 私钥（Config.PrivateKey，
+    # 即 peer 身份），覆盖会删私钥 → daemon 重新生成新私钥 → 注册为全新 peer、旧 peer 被顶掉。
+    - name: 创建配置目录
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/netbird
+        - /var/lib/netbird
+
+    - name: 写入 legacy 配置
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../scripts/install_netbird_bin.sh"
-        dest: /root/install_netbird_bin.sh
+        content: |
+          {
+            "ManagementURL": {
+              "Scheme": "https",
+              "Host": "{{ netbird_mgmt_host }}"
+            }
+          }
+        dest: /etc/netbird/config.json
         owner: root
         group: root
+        mode: "0644"
+      notify: restart netbird
+
+    # --- systemd drop-in: 禁用地理定位数据库下载 ---
+    - name: 创建 drop-in 目录
+      ansible.builtin.file:
+        path: /etc/systemd/system/netbird.service.d
+        state: directory
         mode: "0755"
 
-    # --- 执行安装（受 --check 影响，dry-run 时跳过） ---
-    # 脚本幂等: 二进制一致且服务运行中时输出 SKIP_INSTALL 并跳过
-    - name: 执行 NetBird 客户端安装脚本
-      ansible.builtin.shell: bash /root/install_netbird_bin.sh
-      environment:
-        NETBIRD_MANAGEMENT_URL: "{{ netbird_mgmt_url }}"
-      register: agent_install
-      changed_when: "'SKIP_INSTALL' not in agent_install.stdout"
-      async: 300
-      poll: 10
-      when: not ansible_check_mode
+    - name: 配置禁用地理定位
+      ansible.builtin.copy:
+        content: |
+          [Service]
+          Environment=NB_DISABLE_GEOLOCATION={{ netbird_disable_geolocation }}
+        dest: /etc/systemd/system/netbird.service.d/10-agent-env.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart netbird
 
-    - name: 安装输出
-      ansible.builtin.debug:
-        msg: "{{ agent_install.stdout_lines | default(['(skipped in check mode)']) }}"
+    # --- 注册并启动服务（service install 为二进制自带的唯一必需命令） ---
+    - name: 注册 netbird systemd 服务
+      ansible.builtin.command: /usr/bin/netbird service install
+      args:
+        creates: /etc/systemd/system/netbird.service
 
-    # --- 验证（始终执行，只读） ---
-    - name: 验证 netbird 版本与服务状态
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: |
-          set -eu
-          netbird version
-          systemctl is-active netbird
-          systemctl is-enabled netbird
-      register: agent_verify
-      changed_when: false
-      check_mode: false
+    - name: 启动并启用 netbird 服务
+      ansible.builtin.systemd:
+        name: netbird
+        daemon_reload: yes
+        enabled: yes
+        state: started
 
-    - name: 确认客户端已安装并运行
-      ansible.builtin.assert:
-        that:
-          # 自构建版本号无固定格式（如 development-e56eb14c5212-dirty），
-          # 只验证版本命令有输出 + 服务 active/enabled（共 3 行）
-          - agent_verify.stdout_lines | length == 3
-          - "'active' in agent_verify.stdout"
-          - "'enabled' in agent_verify.stdout"
-        success_msg: "✓ {{ inventory_hostname }} NetBird 客户端已安装并运行"
-        fail_msg: "✗ {{ inventory_hostname }} NetBird 客户端异常 — 检查: journalctl -u netbird -n 50"
-      when: not ansible_check_mode
+    # 触发 handlers：二进制/配置变化时重启以加载新版本
+    - name: 应用二进制/配置变更
+      ansible.builtin.meta: flush_handlers
 
-    # --- 检查 peer 注册状态（前置于 setup key 获取，避免重复创建 key） ---
-    # CONNECTED                已连接（正常不会走到这里——上方 end_host 已跳过）
-    # REGISTERED_DISCONNECTED  已注册但当前断开——不新建 key，仅无 key 的 netbird up
-    #                          重连（如更新二进制后重启间隙）
-    # NOT_REGISTERED           从未注册——走 setup key 注册流程
-    # 判定依据: netbird status --json 的 netbirdIp/publicKey 字段——注册成功才会被
+    # --- 注册 / 重连 peer ---
+    # 注册判定: netbird status --json 的 netbirdIp/publicKey 字段——注册成功才会被
     # 赋值（NetBird IP 100.x / wg 公钥），未注册为空。不能用 profile 文件判断:
-    # install 脚本会预写 profile，且 daemon 启动时会把默认配置整体落盘
-    # （实测事件: daemon config changed (source=startup)），文件存在或键数都不代表已注册。
-    - name: 检查 peer 注册状态
+    # daemon 启动时会把默认配置整体落盘（source=startup），文件存在不代表已注册。
+    # 连接判定: 与末尾"确认 peer 已连接"断言同一谓词（JSON 含 "Connected"），
+    # 已连接则跳过 netbird up，保证重复执行幂等（不产生无谓的 changed）。
+    - name: 检查 peer 状态
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
           set -u
-          STATUS_JSON="$(timeout 10 netbird status --json 2>/dev/null || true)"
-          if grep -q '"Connected"' <<<"$STATUS_JSON"; then
-            echo CONNECTED
-          elif python3 -c "import json,sys; s=json.load(sys.stdin); sys.exit(0 if s.get('netbirdIp') or s.get('publicKey') else 1)" <<<"$STATUS_JSON" 2>/dev/null; then
-            echo REGISTERED_DISCONNECTED
+          s="$(timeout 10 netbird status --json 2>/dev/null || true)"
+          if [ -z "$s" ]; then
+            echo NOT_REGISTERED
+          elif python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('netbirdIp') or d.get('publicKey') else 1)" <<<"$s" 2>/dev/null; then
+            if printf '%s' "$s" | grep -q '"Connected"'; then
+              echo REGISTERED_CONNECTED
+            else
+              echo REGISTERED_DISCONNECTED
+            fi
           else
             echo NOT_REGISTERED
           fi
-      register: nb_reg_status
+      register: nb_state
       changed_when: false
       check_mode: false
 
     # --- 获取 setup key（仅未注册的 peer；在堡垒机上执行） ---
-    # get_setup_key.sh 走设备码 + 本地表单提交，全程无需浏览器；
-    # 账号默认取脚本内置值（可用 -e netbird_setup_email/-e netbird_setup_password 覆盖）。
-    # 必须在堡垒机上执行: 控制机（家庭网络）到管理域名的 TLS 握手被 GFW/ISP 按 SNI 重置
-    # （见上方 vars 注释），堡垒机在阿里云内网路径上可正常访问管理服务器。
     - name: 上传 get_setup_key.sh 到堡垒机
       ansible.builtin.copy:
         src: "{{ netbird_setup_key_script }}"
@@ -257,9 +210,9 @@
       run_once: true
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'NOT_REGISTERED'
+        - nb_state.stdout == 'NOT_REGISTERED'
 
-    - name: 获取 setup key（{{ netbird_mgmt_url }}，名称 = {{ inventory_hostname }}）
+    - name: 获取 setup key（名称 = {{ inventory_hostname }}）
       ansible.builtin.shell: >
         bash /root/get_setup_key.sh
         --name {{ netbird_setup_key_name }}
@@ -275,27 +228,27 @@
       changed_when: "'Setup Key:' in setup_key_result.stdout"
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'NOT_REGISTERED'
+        - nb_state.stdout == 'NOT_REGISTERED'
 
     - name: 提取 setup key
       ansible.builtin.set_fact:
         netbird_setup_key: "{{ (setup_key_result.stdout | regex_search('Setup Key: (\\S+)', '\\1')) | first }}"
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'NOT_REGISTERED'
+        - nb_state.stdout == 'NOT_REGISTERED'
 
     - name: 校验 setup key 提取成功
       ansible.builtin.assert:
         that:
           - netbird_setup_key | length > 10
         fail_msg: >-
-          无法从 get_setup_key.sh 输出中提取 setup key（{{ netbird_mgmt_url }}）
-          — 请检查网络与账号（-e netbird_setup_email=... -e netbird_setup_password=...）
+          无法从 get_setup_key.sh 输出中提取 setup key（{{ netbird_mgmt_url }}）—
+          请检查网络与账号（-e netbird_setup_email= -e netbird_setup_password=）
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'NOT_REGISTERED'
+        - nb_state.stdout == 'NOT_REGISTERED'
 
-    # --- 注册 / 重连 peer（netbird up） ---
+    # --- netbird up 注册 / 重连 ---
     - name: 通过 setup key 注册 peer（netbird up）
       ansible.builtin.shell:
         executable: /bin/bash
@@ -304,11 +257,9 @@
           timeout 180 netbird up --setup-key {{ netbird_setup_key | default('') }}
       register: nb_up
       changed_when: true
-      async: 200
-      poll: 10
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'NOT_REGISTERED'
+        - nb_state.stdout == 'NOT_REGISTERED'
 
     - name: 重连已注册但断开的 peer（netbird up，无 key）
       ansible.builtin.shell:
@@ -318,13 +269,19 @@
           timeout 180 netbird up
       register: nb_reconnect
       changed_when: true
-      async: 200
-      poll: 10
       when:
         - not ansible_check_mode
-        - nb_reg_status.stdout == 'REGISTERED_DISCONNECTED'
+        - nb_state.stdout == 'REGISTERED_DISCONNECTED'
 
-    - name: 确认 peer 已连接
+    - name: peer 已连接，跳过注册/重连
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} 已注册并连接，无需变更（幂等跳过）"
+      when:
+        - not ansible_check_mode
+        - nb_state.stdout == 'REGISTERED_CONNECTED'
+
+    # --- 验证连接（始终执行，只读） ---
+    - name: 获取连接状态
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
@@ -333,25 +290,30 @@
       register: nb_conn
       changed_when: false
       check_mode: false
+      when: not ansible_check_mode
 
     - name: 确认 peer 已连接
       ansible.builtin.assert:
         that:
           - '"Connected" in nb_conn.stdout'
-        success_msg: "✓ {{ inventory_hostname }} 已通过 setup key 注册并连接 NetBird"
+        success_msg: "✓ {{ inventory_hostname }} 已注册并连接 NetBird"
         fail_msg: "✗ {{ inventory_hostname }} 注册/连接失败 — 检查: journalctl -u netbird -n 50"
       when: not ansible_check_mode
 
     - name: 部署汇总
       ansible.builtin.debug:
         msg:
-          - "=========================================="
-          - "  🎉 NetBird 客户端安装完成: {{ inventory_hostname }}"
-          - "=========================================="
           - "管理服务器: {{ netbird_mgmt_url }}"
           - "二进制: /usr/bin/netbird（自建，无 UI）"
-          - "注册方式: {{ 'setup key（名称 ' ~ netbird_setup_key_name ~ '）' if nb_reg_status.stdout == 'NOT_REGISTERED' else '已有配置（重连）' }}"
+          - "注册方式: {{ 'setup key（名称 ' ~ netbird_setup_key_name ~ '）' if nb_state.stdout == 'NOT_REGISTERED' else ('重连' if nb_state.stdout == 'REGISTERED_DISCONNECTED' else '已连接（跳过）') }}"
           - ""
           - "更新客户端: 替换本地二进制后重跑本 playbook"
-          - "=========================================="
+          - "卸载: ansible-playbook playbooks/delete-netbird-agent.yml"
       when: not ansible_check_mode
+
+  handlers:
+    - name: restart netbird
+      ansible.builtin.systemd:
+        name: netbird
+        daemon_reload: yes
+        state: restarted

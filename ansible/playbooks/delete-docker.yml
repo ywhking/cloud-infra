@@ -1,0 +1,73 @@
+# ============================================================
+# Ansible Playbook: 卸载 Docker（setup-docker.yml 的逆操作）
+# ============================================================
+#
+# 使用方法:
+#   # 所有主机（nat_gateway + public + internal）
+#   ansible-playbook playbooks/delete-docker.yml
+#
+#   # 仅指定分组 / 单台主机（与 setup-docker.yml 一致）
+#   ansible-playbook playbooks/delete-docker.yml -l internal
+#   ansible-playbook playbooks/delete-docker.yml -l web-server
+#
+#   # 连数据卷与配置一起删除（默认保留 /var/lib/docker 与 /etc/docker）
+#   ansible-playbook playbooks/delete-docker.yml -e docker_purge_data=1
+#
+# 行为（幂等，可重复执行）:
+#   - 停止并禁用 docker 服务（若存在）→ 卸载 docker-ce 系列包（purge + autoremove）
+#     → 清理 apt 源定义与 GPG key → 可选删除 /var/lib/docker 与 /etc/docker
+#   - 全程使用内置模块声明式执行，模块天然幂等：未安装时各步骤返回 ok 无变更
+#   - 注意: 停止 docker 服务会终止所有正在运行的容器
+#
+# 前置条件:
+#   - 已运行 ./inventory/generate_inventory.sh --write（资源变更后）
+# ============================================================
+
+- name: Uninstall Docker from target ECS
+  hosts: "{{ docker_target | default('all') }}"
+  gather_facts: yes
+  tags: [docker]
+
+  vars:
+    # 是否连 /var/lib/docker 数据卷与 /etc/docker 配置一起删除（默认保留）
+    docker_purge_data: false
+
+  tasks:
+    # systemd 模块对不存在的 unit 会报错，故先用 service_facts 判断是否存在
+    - name: 收集服务状态
+      ansible.builtin.service_facts:
+
+    - name: 停止并禁用 Docker 服务
+      ansible.builtin.systemd:
+        name: docker
+        state: stopped
+        enabled: no
+      when: "'docker.service' in ansible_facts.services"
+
+    - name: 卸载 Docker 软件包
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: absent
+        purge: yes
+        autoremove: yes
+
+    - name: 清理 Docker apt 源与 GPG key
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/docker.sources
+        - /etc/apt/keyrings/docker.asc
+
+    - name: 删除数据卷与配置（docker_purge_data=1 时）
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/docker
+        - /etc/docker
+      when: docker_purge_data | bool

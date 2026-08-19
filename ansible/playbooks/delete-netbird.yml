@@ -1,0 +1,73 @@
+# ============================================================
+# Ansible Playbook: 卸载 NetBird 服务端（setup-netbird.yml 的逆操作）
+# ============================================================
+#
+# 使用方法:
+#   # 预览
+#   ansible-playbook playbooks/delete-netbird.yml --check
+#
+#   # 卸载（默认保留数据卷）
+#   ansible-playbook playbooks/delete-netbird.yml
+#
+#   # 连数据卷一起删除（不可恢复，peer 记录/证书等全部清空）
+#   ansible-playbook playbooks/delete-netbird.yml -e netbird_purge_data=1
+#
+# 行为（幂等，可重复执行）:
+#   - docker compose down 停止并移除容器（netbird_purge_data=1 时加 --volumes）
+#   - 删除安装目录 /opt/netbird-install 与安装包归档 /opt/netbird-install-*.tar.gz
+#   - 未部署 → 全部跳过
+#
+# 注意: 服务端卸载后所有 agent peer 失联（预期行为）；客户端卸载见
+#       delete-netbird-agent.yml。域名 A 记录由 terraform dns.tf 管理，
+#       本 playbook 不处理。若保留数据卷后重新部署，config.yaml 的
+#       encryptionKey 已随安装目录删除而丢失，旧数据无法解密——重新部署
+#       前请用 -e netbird_purge_data=1 清空数据卷，或接受全新初始化。
+# ============================================================
+
+- name: Uninstall NetBird server from bastion (nat_gateway)
+  hosts: nat_gateway
+  gather_facts: yes
+  tags: [netbird]
+
+  vars:
+    netbird_install_dir: /opt/netbird-install
+    # 是否连同数据卷一起删除（默认保留，与 docker compose down 默认行为一致）
+    netbird_purge_data: false
+
+  tasks:
+    - name: 检测已有安装
+      ansible.builtin.stat:
+        path: "{{ netbird_install_dir }}/docker-compose.yml"
+      register: existing_install
+
+    - name: 停止并移除容器（docker compose down）
+      community.docker.docker_compose_v2:
+        project_src: "{{ netbird_install_dir }}"
+        state: absent
+        remove_orphans: true
+        remove_volumes: "{{ netbird_purge_data | bool }}"
+      when: existing_install.stat.exists
+
+    - name: 删除安装目录
+      ansible.builtin.file:
+        path: "{{ netbird_install_dir }}"
+        state: absent
+
+    - name: 查找安装包归档
+      ansible.builtin.find:
+        paths: /opt
+        patterns: "netbird-install-*.tar.gz"
+        file_type: file
+      register: pkg_archives
+
+    - name: 删除安装包归档
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ pkg_archives.files }}"
+
+    - name: 卸载汇总
+      ansible.builtin.debug:
+        msg:
+          - "NetBird 服务端已卸载{{ '（含数据卷）' if netbird_purge_data | bool else '（数据卷保留）' }}"
+          - "重新部署: ansible-playbook playbooks/setup-netbird.yml"

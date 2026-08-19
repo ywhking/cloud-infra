@@ -1,0 +1,169 @@
+# ============================================================
+# Ansible Playbook: 卸载 NetBird 客户端（setup-netbird-agent.yml 的逆操作）
+# ============================================================
+#
+# 使用方法:
+#   # 默认: 内网设备（internal 组，与 setup 一致）
+#   ansible-playbook playbooks/delete-netbird-agent.yml
+#
+#   # 指定主机 / 公网设备组
+#   ansible-playbook playbooks/delete-netbird-agent.yml -l web-server
+#   ansible-playbook playbooks/delete-netbird-agent.yml -e netbird_agent_target=public
+#
+# 行为（幂等，可重复执行）:
+#   - netbird down 断开连接 → 停止并禁用 netbird 服务
+#   - 删除 /usr/bin/netbird 二进制、/etc/netbird 配置、systemd 单元与 drop-in
+#   - 移除 /etc/hosts 中的管理域名解析条目（hairpin NAT 修复条目）
+#   - 未安装 → 全部跳过，仅验证
+#
+# 注意: 服务端（Dashboard）中的 peer 记录与 setup key 不会被本 playbook 删除
+#   （客户端卸载后 peer 失联，记录保留；如需彻底移除请在 Dashboard 手动删除
+#   peer，或等待服务端清理策略过期）。重新部署: 重跑 setup-netbird-agent.yml。
+# ============================================================
+
+- name: Uninstall NetBird agent (self-built binary)
+  hosts: "{{ netbird_agent_target | default('internal', true) }}"
+  gather_facts: yes
+  tags: [netbird-agent]
+
+  vars:
+    netbird_bastion: "{{ groups['nat_gateway'] | first }}"   # 堡垒机主机名（跳过 /etc/hosts 清理）
+
+  tasks:
+    - name: 显示目标主机信息
+      ansible.builtin.debug:
+        msg:
+          - "主机: {{ inventory_hostname }} ({{ ansible_host }})"
+
+    # --- 预检（只读，始终执行） ---
+    - name: 检查客户端安装状态
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if [[ -f /usr/bin/netbird ]]; then
+            echo INSTALLED
+          else
+            echo NOT_INSTALLED
+          fi
+      register: nb_agent_check
+      changed_when: false
+      check_mode: false
+
+    - name: 解析预检结果
+      ansible.builtin.set_fact:
+        netbird_agent_installed: "{{ 'INSTALLED' in nb_agent_check.stdout }}"
+
+    - name: 卸载预检结果
+      ansible.builtin.debug:
+        msg:
+          - "处理方式: {{ '卸载' if netbird_agent_installed else '跳过（本机无 netbird）' }}"
+
+    # 未安装 → 结束本主机（幂等快速路径，不做任何变更）
+    - name: 未安装则结束本主机（幂等快速路径）
+      ansible.builtin.meta: end_host
+      when: not netbird_agent_installed
+
+    # --- 断开并停止服务（受 --check 影响，dry-run 时跳过） ---
+    # netbird down 优雅断开（无需 setup key），随后停止并禁用 systemd 服务
+    - name: 断开 NetBird 连接（netbird down）
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          timeout 60 netbird down 2>/dev/null || true
+          echo "DOWN_DONE"
+      register: nb_down
+      changed_when: netbird_agent_installed | bool
+      when:
+        - not ansible_check_mode
+        - netbird_agent_installed | bool
+
+    - name: 停止并禁用 netbird 服务
+      ansible.builtin.systemd:
+        name: netbird
+        state: stopped
+        enabled: no
+      when: netbird_agent_installed | bool
+
+    # --- 清理文件（file/lineinfile 模块支持 --check 预览） ---
+    # systemd 单元由 install 脚本经 `netbird service install` 写入，
+    # 先 daemon-reload 避免删除单元后 systemd 状态缓存不一致
+    - name: 重新加载 systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: netbird_agent_installed | bool
+
+    - name: 删除二进制、配置与服务单元
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/bin/netbird
+        - /etc/netbird
+        - /etc/systemd/system/netbird.service
+        - /etc/systemd/system/netbird.service.d
+
+    # --- 移除 /etc/hosts 管理域名解析（hairpin 修复条目） ---
+    # 与 setup-netbird-agent.yml 的 lineinfile 同一 regexp；管理地址推导
+    # 也保持一致（-e netbird_management_url > inventory hostvar），
+    # 无法确定域名时跳过（本机可能从未写入该条目）。
+    - name: 确定 NetBird 管理服务器地址
+      ansible.builtin.set_fact:
+        netbird_mgmt_url: "{{ netbird_management_url | default(hostvars[inventory_hostname].netbird_management_url | default('', true), true) }}"
+
+    - name: 提取管理域名
+      ansible.builtin.set_fact:
+        netbird_mgmt_domain: "{{ netbird_mgmt_url | regex_replace('^https://([^/:]+).*$', '\\1') }}"
+
+    - name: 移除 /etc/hosts 中的管理域名解析
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "{{ netbird_mgmt_domain }}$"
+        state: absent
+      when:
+        - inventory_hostname != netbird_bastion
+        - netbird_mgmt_domain != ''
+
+    # --- 验证（始终执行，只读） ---
+    - name: 验证 netbird 已卸载
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          if command -v netbird >/dev/null 2>&1; then
+            echo "NETBIRD_STILL_INSTALLED"
+          else
+            echo "NETBIRD_REMOVED"
+          fi
+      register: nb_remove_verify
+      changed_when: false
+      check_mode: false
+
+    - name: 确认客户端已卸载
+      ansible.builtin.assert:
+        that:
+          - "'NETBIRD_REMOVED' in nb_remove_verify.stdout"
+        success_msg: "✓ {{ inventory_hostname }} NetBird 客户端已卸载"
+        fail_msg: "✗ {{ inventory_hostname }} netbird 二进制仍存在，卸载失败"
+      when: not ansible_check_mode
+
+    - name: 验证（check 模式）
+      ansible.builtin.debug:
+        msg:
+          - "⚠️  当前处于 check 模式：仅预览将执行的卸载操作，未做任何变更"
+          - "   实际执行: ansible-playbook playbooks/delete-netbird-agent.yml"
+      when: ansible_check_mode
+
+    - name: 卸载汇总
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "  🗑️  NetBird 客户端卸载完成: {{ inventory_hostname }}"
+          - "=========================================="
+          - ""
+          - "已执行: netbird down → 停止/禁用服务 → 删除二进制与配置"
+          - ""
+          - "注意:"
+          - "  - 服务端（Dashboard）中的 peer 记录与 setup key 保留，"
+          - "    如需彻底移除请在 Dashboard 手动删除 peer"
+          - "  - 重新部署: ansible-playbook playbooks/setup-netbird-agent.yml"
+          - "=========================================="
+      when: not ansible_check_mode

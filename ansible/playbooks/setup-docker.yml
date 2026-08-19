@@ -13,23 +13,26 @@
 #   # 指定单台主机（实例名，即 terraform.tfvars 中的 key）
 #   ansible-playbook playbooks/setup-docker.yml -l web-server
 #
-#   # 中国区加速: 使用阿里云 docker-ce apt 镜像源 + 镜像加速器
+#   # 默认 apt 源已是阿里云镜像（官方源 download.docker.com 经 GFW 限速）；
+#   # 配置镜像加速器（默认未配置）:
 #   ansible-playbook playbooks/setup-docker.yml -l internal \
-#     -e docker_repo_base=https://mirrors.aliyun.com/docker-ce/linux/ubuntu \
 #     -e docker_mirrors=https://docker.m.daocloud.io
 #
-#   # 跳过 hello-world 验证
-#   ansible-playbook playbooks/setup-docker.yml -e RUN_HELLO_WORLD=0
+#   # 如需改回官方源:
+#   ansible-playbook playbooks/setup-docker.yml \
+#     -e docker_repo_base=https://download.docker.com/linux/ubuntu
 #
-#   # 最低版本要求（已安装版本低于此值时先卸载再重装；默认 26.1.0）
-#   ansible-playbook playbooks/setup-docker.yml -e docker_min_version=27.0.0
+# 幂等: 全程使用 Ansible 内置模块声明式配置，模块天然幂等——
+#   apt state:present 已安装则跳过、get_url/copy 目标内容未变化则不写入、
+#   systemd 已启用/运行则跳过。重复执行安全，无需 shell 预检或 meta:end_host。
 #
-#   # 强制卸载重装（即使版本已满足要求）
-#   ansible-playbook playbooks/setup-docker.yml -e docker_force_reinstall=1
+# 强制重装: 不再提供 docker_force_reinstall / docker_min_version 参数；
+#   需要强制重装时先执行 delete-docker.yml 卸载再本 playbook 重装，
+#   或用 `-e docker_state=latest` 触发升级到仓库最新版。
 #
 # 前置条件:
 #   - terraform apply 已执行完毕，且已运行 ./inventory/generate_inventory.sh --write
-#   - 目标 ECS 为 Ubuntu 24.04
+#   - 目标 ECS 为 Ubuntu 24.04（仓库套件取 ansible_facts.distribution_release）
 # ============================================================
 
 - name: Install Docker on target ECS
@@ -37,149 +40,78 @@
   gather_facts: yes
   tags: [docker]
 
-  # 注意: 不要在 vars 里定义 docker_repo_base / docker_mirrors 的自引用默认值
-  #   （如 "{{ docker_repo_base | default(...) }}"），Ansible 会递归模板求值报错。
-  #   改为在任务内用 default(..., true) 解析——-e 传入时正常覆盖，未传入时用默认值。
-
-  # --- 版本策略（-e 可覆盖） ---
   vars:
-    # 最低可接受的 Docker 版本；已安装版本低于此值（或未安装）时上传脚本重装
-    docker_min_version: "26.1.0"
-    # 强制卸载重装（即使版本已满足要求）
-    docker_force_reinstall: false
+    # Docker apt 仓库地址（默认阿里云镜像；官方源 download.docker.com 经 GFW 限速）
+    docker_repo_base: "https://mirrors.aliyun.com/docker-ce/linux/ubuntu"
+    # Docker Hub 镜像加速器（逗号分隔，写入 daemon.json 的 registry-mirrors；留空则不配置）
+    docker_mirrors: ""
+    # Docker Engine 及其插件（docker-ce 依赖 containerd.io 等，由 apt 自动解析）
+    docker_packages:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
 
   tasks:
-    - name: 显示目标主机信息
-      ansible.builtin.debug:
-        msg:
-          - "主机: {{ inventory_hostname }} ({{ ansible_host }})"
-          - "系统: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
-          - "最低 Docker 版本要求: {{ docker_min_version }}"
-          - "apt 源: {{ docker_repo_base | default('https://download.docker.com/linux/ubuntu', true) }}"
-          - "镜像加速器: {{ docker_mirrors | default('（未配置）', true) }}"
+    # ca-certificates 供 get_url 下载 GPG key 时做 HTTPS 校验证书（Ubuntu 基础镜像已含，幂等跳过）
+    - name: 安装前置依赖
+      ansible.builtin.apt:
+        name: ca-certificates
+        state: present
 
-    # --- 版本预检（上传安装脚本之前，只读；check 模式下也执行） ---
-    # 已安装且版本 >= docker_min_version → 跳过上传与安装，仅确保服务运行；
-    # 已安装但版本过低（或 docker_force_reinstall=1）→ FORCE_REINSTALL=1 先卸载再重装；
-    # 未安装 → 正常全新安装。
-    - name: 检查已安装的 Docker 版本
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: |
-          if command -v docker >/dev/null 2>&1; then
-            # 仅提取版本号（"Docker version 28.0.1, build xxx" → "28.0.1"），
-            # 在 shell 侧解析而非 Ansible regex_search——ansible-core 2.21 起
-            # regex_search 带捕获组返回列表，无法直接用于 is version 比较
-            docker --version | awk '{print $3}' | cut -d',' -f1
-          else
-            echo "DOCKER_NOT_INSTALLED"
-          fi
-      register: docker_precheck
-      changed_when: false
-      check_mode: false
+    - name: 确保 apt keyrings 目录存在
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
 
-    - name: 解析版本预检结果
-      ansible.builtin.set_fact:
-        docker_installed: "{{ 'DOCKER_NOT_INSTALLED' not in docker_precheck.stdout }}"
-        docker_current_version: "{{ docker_precheck.stdout | trim }}"
+    - name: 下载 Docker GPG key
+      ansible.builtin.get_url:
+        url: "{{ docker_repo_base }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
 
-    - name: 判断是否需要重装
-      ansible.builtin.set_fact:
-        # 满足任一条件即重装：强制重装 / 未安装 / 版本低于最低要求
-        # （版本串解析失败视为不满足 → 走重装兜底）
-        docker_need_reinstall: >-
-          {{ docker_force_reinstall | bool
-             or not docker_installed
-             or not (docker_current_version | length > 0
-                     and docker_current_version is version(docker_min_version, '>=')) }}
-
-    - name: Docker 版本预检结果
-      ansible.builtin.debug:
-        msg:
-          - "已安装版本: {{ docker_current_version if docker_installed else '（未安装）' }}"
-          - "最低要求版本: {{ docker_min_version }}"
-          - "处理方式: {{ '全新安装' if not docker_installed else ('卸载重装（版本过低/强制重装）' if docker_need_reinstall | bool else '跳过安装（版本已满足）') }}"
-
-    # --- 上传 + 安装（仅当需要重装/全新安装；版本满足时整段跳过） ---
-    - name: 上传 install_docker.sh 到目标 ECS
+    # deb822 .sources 格式；Architectures 省略时 apt 默认取本机架构
+    - name: 配置 Docker apt 仓库
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../scripts/install_docker.sh"
-        dest: /root/install_docker.sh
+        dest: /etc/apt/sources.list.d/docker.sources
         owner: root
         group: root
-        mode: "0755"
-      when: docker_need_reinstall | bool
+        mode: "0644"
+        content: |
+          Types: deb
+          URIs: {{ docker_repo_base }}
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: stable
+          Signed-By: /etc/apt/keyrings/docker.asc
 
-    # --- 执行安装（受 --check 影响，dry-run 时跳过） ---
-    # 脚本幂等：docker 已安装时走快速路径（跳过 apt 仓库配置与安装，只做
-    # 服务/组/加速器配置），输出含「跳过安装」标记，changed_when 据此不再报变更。
-    # 版本过低/强制重装时 FORCE_REINSTALL=1：脚本先卸载 docker-ce 系列包
-    # （保留 /var/lib/docker 数据卷与 /etc/docker 配置）再全新安装，输出
-    # 不含「跳过安装」→ 报变更。
-    # async 窗口放宽到 1200s：全新安装含大体积下载（官方源经 GFW/堡垒机 NAT 慢），
-    # 600s 窗口曾在真实环境超时（实测任务耗时 620s）。
-    # 通过 environment 传递 apt 源与镜像加速器，脚本读取同名环境变量。
-    - name: 执行 Docker 安装脚本
-      ansible.builtin.shell: bash /root/install_docker.sh
-      environment:
-        APT_REPO_BASE: "{{ docker_repo_base | default('https://download.docker.com/linux/ubuntu', true) }}"
-        DOCKER_MIRRORS: "{{ docker_mirrors | default('', true) }}"
-        # 已安装但需重装（版本过低/强制）时先卸载再装；未安装时置 0 走全新安装
-        FORCE_REINSTALL: "{{ '1' if docker_installed | bool else '0' }}"
-      register: docker_install
-      changed_when: "'跳过安装' not in docker_install.stdout"
-      async: 1200
-      poll: 10
-      when:
-        - not ansible_check_mode
-        - docker_need_reinstall | bool
+    - name: 安装 Docker Engine
+      ansible.builtin.apt:
+        name: "{{ docker_packages }}"
+        state: "{{ docker_state | default('present') }}"
+        update_cache: yes
 
-    - name: 安装输出
-      ansible.builtin.debug:
-        msg: "{{ docker_install.stdout_lines | default(['（已跳过：Docker 版本满足要求或 check 模式）']) }}"
+    - name: 配置镜像加速器
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {
+            "registry-mirrors": {{ docker_mirrors.split(',') | map('trim') | select | list | to_json }}
+          }
+      notify: 重启 Docker
+      when: docker_mirrors | length > 0
 
-    # --- 版本已满足：跳过安装，仅确保 docker 服务已启动 ---
-    # systemd 模块幂等：服务已运行则不报变更，未运行则启动并报变更。
-    # 重装/全新安装路径下服务由脚本启用并启动（verify_install 兜底校验）。
-    - name: 确保 docker 服务已启动
+    - name: 确保 Docker 服务已启用并运行
       ansible.builtin.systemd:
         name: docker
-        state: started
         enabled: yes
-      when:
-        - not ansible_check_mode
-        - not docker_need_reinstall | bool
+        state: started
 
-    # --- 验证（始终执行，只读） ---
-    - name: 验证 docker 与 compose 版本
-      ansible.builtin.shell:
-        executable: /bin/bash
-        cmd: |
-          set -eu
-          docker --version
-          docker compose version
-          systemctl is-active docker
-      register: docker_verify
-      changed_when: false
-      check_mode: false
-
-    - name: 验证结果
-      ansible.builtin.debug:
-        msg: "{{ docker_verify.stdout_lines }}"
-
-    - name: 确认 docker 已安装并运行
-      ansible.builtin.assert:
-        that:
-          - "'Docker version' in docker_verify.stdout"
-          - "'Docker Compose version' in docker_verify.stdout"
-          - "'active' in docker_verify.stdout"
-        success_msg: "✓ {{ inventory_hostname }} Docker 已安装并运行"
-        fail_msg: "✗ {{ inventory_hostname }} Docker 未正确安装或服务未运行"
-      when: not ansible_check_mode
-
-    - name: 验证（check 模式）
-      ansible.builtin.debug:
-        msg:
-          - "⚠️  当前处于 check 模式：版本预检已执行，安装与断言已跳过"
-          - "   实际执行: ansible-playbook playbooks/setup-docker.yml"
-      when: ansible_check_mode
+  handlers:
+    - name: 重启 Docker
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted

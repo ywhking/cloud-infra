@@ -14,14 +14,15 @@
 #     --no-key    只验证登录(设备码流程 → /api/users/current),不创建 setup key
 #
 # 环境变量:
-#   MGMT_URL / EMAIL / PASSWORD   连接与账号(默认 vpn1.ohmynet.vip / admin@ohmynet.vip / QWe123.456,
-#                                 与 setup-netbird.yml 自动注册的初始 admin 一致)
+#   MGMT_URL / EMAIL / PASSWORD   连接与账号(默认 vpn1.ohmynet.vip / admin@<主域名> / QWe123.456,
+#                                 邮箱从 MGMT_URL 推导，与 setup-netbird.yml 自动注册的初始 admin 一致)
 #   DEBUG=1                       打印调试信息
 # =============================================================================
 set -uo pipefail
 
 MGMT_URL="${MGMT_URL:-https://vpn1.ohmynet.vip}"
-EMAIL="${EMAIL:-admin@ohmynet.vip}"
+# 邮箱默认从 MGMT_URL 推导 admin@<主域名>（https://bastion.ohmynet.vip → admin@ohmynet.vip）
+EMAIL="${EMAIL:-admin@$(echo "${MGMT_URL#*://}" | cut -d/ -f1 | sed 's/^[^.]*\.//')}"
 PASSWORD="${PASSWORD:-QWe123.456}"
 CLIENT_ID="netbird-dashboard"          # Dex 静态客户端(Dashboard)
 SCOPE="openid email profile offline_access"

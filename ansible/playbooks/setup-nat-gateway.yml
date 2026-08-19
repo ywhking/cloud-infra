@@ -1,0 +1,60 @@
+# ============================================================
+# 配置堡垒机 NAT 网关（单网卡 MASQUERADE，声明式、幂等）
+# ============================================================
+# 核心两步：开启 IP 转发 + MASQUERADE，外加两条必要支撑：
+#   - FORWARD hairpin 放行：Docker（后续装）会把 FORWARD 策略改 DROP，
+#     缺这条显式 ACCEPT 内网转发会在 Docker 启动后失效。
+#   - netfilter-persistent save：iptables 模块只改内存态不落盘，
+#     重启后 MASQUERADE 会丢（sysctl 模块已自动持久化）。
+#
+# 用法:
+#   ansible-playbook playbooks/setup-nat-gateway.yml            # 执行（幂等）
+#   ansible-playbook playbooks/setup-nat-gateway.yml --check    # 预览
+# 回滚: ansible-playbook playbooks/delete-nat-gateway.yml
+
+- name: Configure NAT gateway on bastion ECS
+  hosts: nat_gateway
+  gather_facts: yes
+
+  vars:
+    nat_iface: "{{ ansible_facts.default_ipv4.interface | default('eth0') }}"
+    nat_sysctl_file: /etc/sysctl.d/99-nat-gateway.conf
+
+  tasks:
+    - name: 安装 iptables-persistent（提供 netfilter-persistent）
+      ansible.builtin.apt:
+        name: iptables-persistent
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: 开启 IP 转发
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: "1"
+        sysctl_file: "{{ nat_sysctl_file }}"
+        reload: yes
+        sysctl_set: yes
+
+    - name: MASQUERADE 内网流量
+      ansible.builtin.iptables:
+        table: nat
+        chain: POSTROUTING
+        source: "{{ vpc_cidr }}"
+        out_interface: "{{ nat_iface }}"
+        jump: MASQUERADE
+        comment: "NAT gateway: masquerade"
+
+    - name: 放行内网子网转发（单网卡 hairpin）
+      ansible.builtin.iptables:
+        chain: FORWARD
+        in_interface: "{{ nat_iface }}"
+        out_interface: "{{ nat_iface }}"
+        jump: ACCEPT
+        comment: "NAT gateway: forward"
+
+    - name: 持久化 iptables 规则
+      ansible.builtin.command: netfilter-persistent save
+      changed_when: true

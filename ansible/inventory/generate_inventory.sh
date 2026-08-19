@@ -239,7 +239,7 @@ write_static_inventory() {
     echo ""
     echo "后续命令无需再指定 -i："
     echo "  ansible all -m ping"
-    echo "  ansible-playbook playbooks/setup-network.yml"
+    echo "  ansible-playbook playbooks/setup-nat-gateway.yml"
 }
 
 # ---- 主入口 ----
